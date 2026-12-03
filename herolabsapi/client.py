@@ -80,6 +80,48 @@ class Client:
         await client.async_authenticate()
         return client
 
+    @classmethod
+    def from_token(
+        cls,
+        token: str,
+        *,
+        session: ClientSession | None = None,
+        logger: logging.Logger = LOGGER,
+        request_retry_delay: int = DEFAULT_RETRY_DELAY,
+        request_retries: int = DEFAULT_RETRIES,
+    ) -> "Client":
+        """Get an API client that uses an existing access token.
+
+        Intended for accounts that sign in with a federated identity provider
+        (Sign in with Apple / Google) and therefore have no password. The token
+        is the Bearer value the Watergate app sends in its Authorization header.
+
+        A token-only client cannot re-authenticate by itself: when the token is
+        rejected an InvalidCredentialsError is raised and a new token is needed.
+        Call async_refresh_token() periodically to keep the token alive.
+        """
+        client = cls(
+            session=session,
+            logger=logger,
+            request_retry_delay=request_retry_delay,
+            request_retries=request_retries,
+        )
+        token = token.strip()
+        if token.lower().startswith("bearer "):
+            token = token[len("bearer "):].strip()
+        client._token = token
+        return client
+
+    @property
+    def token(self) -> str | None:
+        """Return the current access token."""
+        return self._token
+
+    @property
+    def can_reauthenticate(self) -> bool:
+        """Return True if the client has an email & password to obtain new tokens."""
+        return bool(self._email and self._password)
+
     async def _async_request(
         self, method: str, endpoint: str, **kwargs: dict[str, Any]
     ) -> dict[str, Any] | list[dict[str, Any]]:
@@ -118,11 +160,19 @@ class Client:
                     if "/valve" in endpoint:
                         print("Valve control initiated, this should action within one minute")
                         break
-                    if endpoint == SIGN_OUT_RESOURCE:
+                    if endpoint in (SIGN_OUT_RESOURCE, REFRESH_TOKEN_RESOURCE) and resp.status < 400:
                         break
+                    auth_failed = True
+                else:
+                    auth_failed = resp.status == 401
+
+                if auth_failed:
                     if endpoint == AUTH_RESOURCE:
                         # If we are seeing this error upon login, we assume the email/password are bad:
                         raise InvalidCredentialsError("Invalid credentials") from None
+                    if not self.can_reauthenticate:
+                        # Token-only client: nothing we can do but report it.
+                        raise InvalidCredentialsError("Access token rejected or expired") from None
                     # ...otherwise, we assume the token has expired, so we make a few
                     # attempts to refresh it and retry the original request:
                     retry += 1
@@ -162,6 +212,9 @@ class Client:
         The default expiration duration should be two weeks (emails exchanged with hero labs developer)
         At my request they will add the token expiry time to the API response"""
 
+        if not self.can_reauthenticate:
+            raise InvalidCredentialsError("No email/password available to obtain a new token")
+
         self._token = None
         token_resp = cast(
             str,
@@ -182,7 +235,22 @@ class Client:
         await self._async_request("delete", SIGN_OUT_RESOURCE)
         return print("Your current API authentication token has now been invalidated")
 
+    async def async_refresh_token(self) -> str | None:
+        """Refresh the current token and return the token now in use.
+
+        If the API returns a new token it replaces the current one; otherwise the
+        existing token is assumed to have had its expiry extended.
+        """
+        data = await self._async_request("put", REFRESH_TOKEN_RESOURCE)
+        if isinstance(data, dict):
+            for key in ("token_details", "token", "access_token"):
+                new_token = data.get(key)
+                if isinstance(new_token, str) and new_token:
+                    self._token = new_token
+                    break
+        return self._token
+
     async def refresh_token(self):
         """Refresh current token."""
-        await self._async_request("put", REFRESH_TOKEN_RESOURCE)
+        await self.async_refresh_token()
         return print("Your current API authentication token has now been refreshed")
